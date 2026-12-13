@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Server-side Cloudflare R2 presigned URL and Supabase metadata service for Gidkami",
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node server.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
