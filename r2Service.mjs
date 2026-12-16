@@ -1,4 +1,4 @@
-import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import crypto from "node:crypto";
 import { sanitizeUserSegment, validateMediaUploadRequest } from "./config.mjs";
@@ -130,4 +130,31 @@ export async function generatePresignedDownload({
     objectKey: cleanKey,
     expiresInSeconds: r2Config.downloadTtlSeconds
   };
+}
+
+export async function deleteR2Object({
+  s3Client,
+  r2Config,
+  objectKey
+}) {
+  const cleanKey = String(objectKey || "").trim();
+  if (!cleanKey || cleanKey.includes("..") || !ALLOWED_MEDIA_KEY_REGEX.test(cleanKey)) {
+    return false;
+  }
+  try {
+    await s3Client.send(
+      new DeleteObjectCommand({
+        Bucket: r2Config.bucketName,
+        Key: cleanKey
+      })
+    );
+    return true;
+  } catch (err) {
+    const status = err?.$metadata?.httpStatusCode;
+    const name = err?.name || err?.Code || "";
+    if (status === 404 || name === "NotFound" || name === "NoSuchKey") {
+      return false;
+    }
+    throw err;
+  }
 }
