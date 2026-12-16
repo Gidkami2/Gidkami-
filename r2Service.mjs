@@ -8,11 +8,46 @@ export function createR2S3Client(r2Config) {
     region: "auto",
     endpoint: r2Config.endpoint,
     forcePathStyle: true,
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
     credentials: {
       accessKeyId: r2Config.accessKeyId,
       secretAccessKey: r2Config.secretAccessKey
     }
   });
+}
+
+export async function verifyR2ObjectExists({
+  s3Client,
+  r2Config,
+  objectKey,
+  kind = "video"
+}) {
+  if (!objectKey || objectKey.includes("..")) {
+    const err = new Error(`Invalid R2 ${kind} object key.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  try {
+    await s3Client.send(
+      new HeadObjectCommand({
+        Bucket: r2Config.bucketName,
+        Key: objectKey
+      })
+    );
+  } catch (err) {
+    const status = err?.$metadata?.httpStatusCode;
+    const name = err?.name || err?.Code || "";
+    if (status === 404 || name === "NotFound" || name === "NoSuchKey") {
+      const notFoundErr = new Error(
+        `Uploaded ${kind} file was not found in Cloudflare R2 (${r2Config.bucketName}). Please retry the upload.`
+      );
+      notFoundErr.statusCode = 400;
+      throw notFoundErr;
+    }
+    throw err;
+  }
 }
 
 export async function generatePresignedUpload({
@@ -45,11 +80,7 @@ export async function generatePresignedUpload({
     Bucket: r2Config.bucketName,
     Key: objectKey,
     ContentType: validation.normalizedMime,
-    ContentLength: Number(fileSizeBytes),
-    Metadata: {
-      uploader: safeUser,
-      kind
-    }
+    ContentLength: Number(fileSizeBytes)
   });
 
   const uploadUrl = await getSignedUrl(s3Client, command, {
@@ -65,30 +96,29 @@ export async function generatePresignedUpload({
   };
 }
 
+const ALLOWED_MEDIA_KEY_REGEX = /^(videos|thumbnails)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/;
+
 export async function generatePresignedDownload({
   s3Client,
   r2Config,
   objectKey,
-  verifyExists = false
+  verifyExists = false,
+  kind = "video"
 }) {
-  if (!objectKey || objectKey.includes("..")) {
+  const cleanKey = String(objectKey || "").trim();
+  if (!cleanKey || cleanKey.includes("..") || !ALLOWED_MEDIA_KEY_REGEX.test(cleanKey)) {
     const err = new Error("Invalid R2 object key.");
     err.statusCode = 400;
     throw err;
   }
 
   if (verifyExists) {
-    await s3Client.send(
-      new HeadObjectCommand({
-        Bucket: r2Config.bucketName,
-        Key: objectKey
-      })
-    );
+    await verifyR2ObjectExists({ s3Client, r2Config, objectKey: cleanKey, kind });
   }
 
   const command = new GetObjectCommand({
     Bucket: r2Config.bucketName,
-    Key: objectKey
+    Key: cleanKey
   });
 
   const downloadUrl = await getSignedUrl(s3Client, command, {
@@ -97,7 +127,7 @@ export async function generatePresignedDownload({
 
   return {
     downloadUrl,
-    objectKey,
+    objectKey: cleanKey,
     expiresInSeconds: r2Config.downloadTtlSeconds
   };
 }
