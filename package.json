@@ -3,9 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "src/server.mjs",
   "description": "Server-side Cloudflare R2 presigned URL and Supabase metadata service for Gidkami",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
-    "start": "node server.mjs",
+    "start": "node src/server.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
