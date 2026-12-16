@@ -499,3 +499,187 @@ test("CLI startup binds to 0.0.0.0:PORT from repo root (node backend/src/server.
     await new Promise((resolve) => child.once("exit", resolve));
   }
 });
+
+test("GET /v/:videoId serves XSS-safe OpenGraph HTML and DELETE /api/videos/:id enforces ownership and deletes R2 objects", async () => {
+  const cfg = loadR2Config(TEST_R2_ENV);
+  const realS3 = createR2S3Client(cfg);
+  const deletedR2Keys = [];
+  const mockS3 = {
+    config: realS3.config,
+    middlewareStack: realS3.middlewareStack,
+    send: async (command) => {
+      if (command?.constructor?.name === "DeleteObjectCommand") {
+        deletedR2Keys.push(command.input.Key);
+        return {};
+      }
+      return realS3.send(command);
+    }
+  };
+
+  let currentUserId = "owner-1";
+  let videoDeletedInDb = false;
+  let moderatedPatch = null;
+
+  const mockFetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/auth/v1/user")) {
+      return new Response(JSON.stringify({ id: currentUserId, email: `${currentUserId}@gidkami.app` }), { status: 200 });
+    }
+    if (u.includes("/rest/v1/profiles") && (!init?.method || init.method === "GET")) {
+      const isAdmin = currentUserId === "admin-1";
+      return new Response(JSON.stringify([{ id: currentUserId, is_admin: isAdmin, is_suspended: false }]), { status: 200 });
+    }
+    if (u.includes("/rest/v1/profiles") && init?.method === "PATCH") {
+      moderatedPatch = JSON.parse(init.body);
+      return new Response(JSON.stringify([{ id: "target-user", ...moderatedPatch }]), { status: 200 });
+    }
+    if (u.includes("/rest/v1/videos") && (!init?.method || init.method === "GET")) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: "vid-123",
+            creator_id: "owner-1",
+            caption: '<script>alert("xss")</script> Dance',
+            hashtags: ["gidkami"],
+            category: "DANCE",
+            music_title: "Pulse",
+            duration_seconds: 15,
+            r2_object_key: "videos/owner-1/clip.mp4",
+            thumbnail_object_key: "thumbnails/owner-1/cover.jpg",
+            profiles: { id: "owner-1", username: "owner_one", display_name: "Owner", initials: "OO", accent_hex: 4294914127 }
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/rest/v1/videos") && init?.method === "DELETE") {
+      videoDeletedInDb = true;
+      return new Response(null, { status: 204 });
+    }
+    if (u.includes("/auth/v1/admin/users/") && init?.method === "DELETE") {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const server = createGidkamiServer({
+    r2Config: cfg,
+    supabaseConfig: {
+      url: "https://example.supabase.co",
+      anonKey: "anon-key",
+      serviceRoleKey: "service-role-secret"
+    },
+    s3Client: mockS3,
+    fetchImpl: mockFetch
+  });
+
+  await new Promise((resolve) => server.listen(0, "0.0.0.0", resolve));
+  const { port } = server.address();
+  try {
+    // 1. Share landing page escapes script tags, plays video inline, and links to /app and gidkami://video/vid-123
+    const shareRes = await fetch(`http://127.0.0.1:${port}/v/vid-123`);
+    assert.equal(shareRes.status, 200);
+    const html = await shareRes.text();
+    assert.equal(html.includes("<script>alert"), false);
+    assert.ok(html.includes("&lt;script&gt;"));
+    assert.ok(html.includes("gidkami://video/vid-123"));
+    assert.ok(html.includes("<video controls playsinline"));
+    assert.ok(html.includes("/app?v=vid-123"));
+
+    // 2. Stranger cannot delete owner's video
+    currentUserId = "stranger-9";
+    const forbiddenDel = await fetch(`http://127.0.0.1:${port}/api/videos/vid-123`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer valid-jwt" }
+    });
+    assert.equal(forbiddenDel.status, 403);
+    assert.equal(videoDeletedInDb, false);
+
+    // 3. Owner deletes own video -> removes Supabase row + both R2 objects
+    currentUserId = "owner-1";
+    const ownerDel = await fetch(`http://127.0.0.1:${port}/api/videos/vid-123`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer valid-jwt" }
+    });
+    assert.equal(ownerDel.status, 200);
+    assert.equal(videoDeletedInDb, true);
+    assert.deepEqual(deletedR2Keys.sort(), [
+      "thumbnails/owner-1/cover.jpg",
+      "videos/owner-1/clip.mp4"
+    ]);
+
+    // 4. Non-admin cannot moderate users; admin succeeds
+    currentUserId = "owner-1";
+    const forbiddenMod = await fetch(`http://127.0.0.1:${port}/api/admin/moderate-user`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer valid-jwt" },
+      body: JSON.stringify({ targetUserId: "target-user", isVerified: true })
+    });
+    assert.equal(forbiddenMod.status, 403);
+
+    currentUserId = "admin-1";
+    const adminMod = await fetch(`http://127.0.0.1:${port}/api/admin/moderate-user`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer valid-jwt" },
+      body: JSON.stringify({ targetUserId: "target-user", isVerified: true })
+    });
+    assert.equal(adminMod.status, 200);
+    assert.equal(moderatedPatch.is_verified, true);
+
+    // 5. Account deletion succeeds for authenticated user
+    currentUserId = "owner-1";
+    const delAccount = await fetch(`http://127.0.0.1:${port}/api/account`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer valid-jwt" }
+    });
+    assert.equal(delAccount.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Cross-platform Apple/Web PWA (/app, /manifest.webmanifest, /icon.svg, and HTML /) serves cleanly without exposing serviceRoleKey", async () => {
+  const cfg = loadR2Config(TEST_R2_ENV);
+  const s3Client = createR2S3Client(cfg);
+  const secretToken = "super-secret-service-role-key-do-not-leak";
+  const server = createGidkamiServer({
+    r2Config: cfg,
+    supabaseConfig: {
+      url: "https://example.supabase.co",
+      anonKey: "public-anon-key-safe",
+      serviceRoleKey: secretToken
+    },
+    s3Client
+  });
+
+  await new Promise((resolve) => server.listen(0, "0.0.0.0", resolve));
+  const { port } = server.address();
+  try {
+    const appRes = await fetch(`http://127.0.0.1:${port}/app?v=vid-99`);
+    assert.equal(appRes.status, 200);
+    const appHtml = await appRes.text();
+    assert.ok(appHtml.includes("apple-mobile-web-app-capable"));
+    assert.ok(appHtml.includes("public-anon-key-safe"));
+    assert.equal(appHtml.includes(secretToken), false);
+
+    const browserRootRes = await fetch(`http://127.0.0.1:${port}/`, {
+      headers: { Accept: "text/html,application/xhtml+xml" }
+    });
+    assert.equal(browserRootRes.status, 200);
+    assert.match(browserRootRes.headers.get("content-type") || "", /text\/html/);
+
+    const manifestRes = await fetch(`http://127.0.0.1:${port}/manifest.webmanifest`);
+    assert.equal(manifestRes.status, 200);
+    const manifest = await manifestRes.json();
+    assert.equal(manifest.name, "Gidkami");
+    assert.equal(manifest.start_url, "/app");
+
+    const iconRes = await fetch(`http://127.0.0.1:${port}/icon.svg`);
+    assert.equal(iconRes.status, 200);
+    assert.match(iconRes.headers.get("content-type") || "", /image\/svg\+xml/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+
